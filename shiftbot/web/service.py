@@ -233,7 +233,7 @@ class Service:
         status = state["status"]
         if status not in AUTO_ALERT_TITLES:
             return
-        recipients = self.db.targets(point["id"])
+        recipients = self.db.targets(point["id"], auto_day=now.date().isoformat())
         if recipients:
             subject, body = letter(point, state, now, "auto")
             self.db.enqueue(self._jobs(recipients, point, "auto", status, subject, body, now, state["revision"]))
@@ -262,7 +262,7 @@ class Service:
         return points
 
     def snapshot(self):
-        return {"points": self.views(), "people": self.db.list("people"),
+        return {"points": self.views(), "people": self.db.list("people"), "duties": self.db.duties(),
                 "servers": [public(server) | {"health": self.db.get_setting(f"health:{server['id']}")}
                             for server in self.db.list("servers")],
                 "smtp": public(self.db.get_setting("smtp", {})), "smtp_health": self.db.get_setting("health:smtp"),
@@ -358,9 +358,10 @@ class Service:
                 if self._thread and self._stop.is_set():
                     break
                 now = self.now()
+                auto_day = job["day"] if job["kind"] == "auto" else None
                 if job["point"] and not any(contact["email"] == job["recipient"]
-                                            for contact in self.db.targets(job["point"])):
-                    self.db.finish(job["id"], "cancelled", job["attempts"], error="Получатель больше не закреплён за точкой.")
+                                            for contact in self.db.targets(job["point"], auto_day=auto_day)):
+                    self.db.finish(job["id"], "cancelled", job["attempts"], error="Получатель больше не назначен для этой отправки.")
                     continue
                 subject, body = job["subject"], job["body"]
                 if job["kind"] in ("auto", "followup"):

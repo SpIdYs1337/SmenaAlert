@@ -113,6 +113,86 @@ class WebPanelTests(unittest.TestCase):
     def add_person(self, name, email, points=()):
         return self.write("POST", "/people", {"name": name, "email": email, "points": list(points)}, 201)["id"]
 
+    def test_network_duty_replaces_assignments_and_restores_them_after_last_day(self):
+        server = self.configure()
+        regular = self.add_person("Анна", "anna@example.org")
+        first = self.add_person("Иван", "ivan@example.org")
+        second = self.add_person("Ольга", "olga@example.org")
+        point = self.point(server, "Арбат", [regular], 1)
+        self.point(server, "Сокол", [], 2)
+        failed = self.point(server, "Сбой", [regular], 3)
+        self.write("POST", "/duties", {"person": first, "start": "2026-12-31", "end": "2027-01-01"}, 201)
+        self.write("POST", "/duties", {"person": second, "start": "2027-01-02"}, 201)
+        self.write("PUT", "/monitor", {"enabled": True})
+        self.current = datetime(2026, 12, 30, 9, 15, tzinfo=MSK)
+        for expected in (["anna"], ["ivan", "ivan"], ["ivan", "ivan"], ["olga", "olga"], ["anna"]):
+            self.smtp.messages.clear()
+            self.shifts["Арбат"] = [Shift(1, self.current.replace(minute=5))]
+            for _ in range(2):
+                asyncio.run(self.service.check())
+                asyncio.run(self.service.deliver())
+            self.assertEqual([msg[0] for msg in self.smtp.messages], [name + "@example.org" for name in expected])
+            self.assertTrue(any("Смена открыта с опозданием · Арбат" in msg[1] for msg in self.smtp.messages))
+            if len(expected) == 2:
+                self.assertTrue(any("Смена не открыта · Сокол" in msg[1] for msg in self.smtp.messages))
+            self.current += timedelta(days=1)
+        self.assertEqual(self.db.links(), {point: [regular], failed: [regular]})
+
+    def test_duty_rechecks_queue_and_retries_after_reassignment(self):
+        server = self.configure()
+        regular = self.add_person("Анна", "anna@example.org")
+        first = self.add_person("Иван", "ivan@example.org")
+        second = self.add_person("Ольга", "olga@example.org")
+        point = self.point(server, "Арбат", [regular], 1)
+        self.write("PUT", "/monitor", {"enabled": True})
+        self.current = self.current.replace(minute=15)
+        asyncio.run(self.service.check())
+        day = self.current.date().isoformat()
+        duty = self.write("POST", "/duties", {"person": first, "start": day}, 201)["id"]
+        self.smtp.rejected.add("ivan@example.org")
+        asyncio.run(self.service.check())
+        asyncio.run(self.service.deliver())
+        self.assertFalse(self.smtp.messages)
+        self.assertEqual(self.db.targets(point)[0]["id"], regular)
+        self.write("POST", f"/points/{point}/send", {"people": [first]}, 400)
+        self.write("PUT", f"/duties/{duty}", {"person": second, "start": day})
+        self.smtp.rejected.clear()
+        self.current += timedelta(minutes=1)
+        asyncio.run(self.service.check())
+        asyncio.run(self.service.deliver())
+        self.assertEqual([msg[0] for msg in self.smtp.messages], ["olga@example.org"])
+        self.assertEqual({row["recipient"]: row["status"] for row in self.db.history()},
+                         {"anna@example.org": "cancelled", "ivan@example.org": "cancelled", "olga@example.org": "sent"})
+        self.write("DELETE", f"/duties/{duty}", {})
+        asyncio.run(self.service.check())
+        asyncio.run(self.service.deliver())
+        self.assertEqual([msg[0] for msg in self.smtp.messages], ["olga@example.org", "anna@example.org"])
+
+    def test_duty_validates_inclusive_dates_and_protects_active_recipients(self):
+        server = self.configure()
+        self.point(server, "Арбат", [], 1)
+        first = self.add_person("Иван", "ivan@example.org")
+        second = self.add_person("Ольга", "olga@example.org")
+        dates = {"person": first, "start": "2026-11-18", "end": "2026-11-21"}
+        self.assertEqual(self.client.post("/api/duties", json=dates).status_code, 403)
+        self.write("PUT", "/monitor", {"enabled": True}, 400)
+        for change in ({"start": "2026-02-29"}, {"end": "2026-11-17"}, {"person": "gone"}, {"start": 42}):
+            self.write("POST", "/duties", {**dates, **change}, 400)
+        duty = self.write("POST", "/duties", dates, 201)["id"]
+        self.write("PUT", "/monitor", {"enabled": True})
+        self.write("POST", "/duties", {"person": second, "start": "2026-11-21"}, 400)
+        self.write("POST", "/duties", {"person": second, "start": "2026-11-17", "end": "2026-11-22"}, 400)
+        self.write("DELETE", f"/people/{first}", {}, 400)
+        paused = {"email": "ivan@example.org", "active": False}
+        self.write("PUT", f"/people/{first}", paused, 400)
+        self.assertEqual(self.client.get("/api/dashboard").get_json()["duties"], [{**dates, "id": duty}])
+        self.assertEqual(Database(self.db.path).duties(), [{**dates, "id": duty}])
+        self.write("DELETE", f"/duties/{duty}", {})
+        self.write("PUT", f"/people/{first}", paused)
+        self.write("POST", "/duties", dates, 400)
+        self.write("PUT", f"/duties/{duty}", {**dates, "person": second}, 400)
+        self.assertFalse(self.db.duties())
+
     def test_auto_alert_only_goes_to_assigned_people_and_stops_after_opening(self):
         server = self.configure()
         first = self.add_person("Анна", "anna@example.org")

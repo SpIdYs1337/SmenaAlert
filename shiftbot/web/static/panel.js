@@ -7,7 +7,7 @@ const demo = document.body.dataset.demo === "yes";
 const panelName = document.body.dataset.panelName;
 const labels = {
   overview: "Обзор", statistics: "Статистика", points: "Торговые точки", history: "Журнал писем",
-  people: "Получатели", iiko: "Подключение iiko", smtp: "Почта", monitor: "Авторассылка",
+  people: "Получатели", duties: "Дежурства ТУ", iiko: "Подключение iiko", smtp: "Почта", monitor: "Авторассылка",
 };
 const statusLabels = {
   on_time: ["Вовремя", "green", "check-circle"], late_open: ["Открыта поздно", "amber", "clock"],
@@ -121,7 +121,7 @@ function route() {
   }
 }
 function render() {
-  const pages = {overview: pointsPage, statistics: statisticsPage, points: pointsPage, people: peoplePage, history: historyPage,
+  const pages = {overview: pointsPage, statistics: statisticsPage, points: pointsPage, people: peoplePage, duties: dutiesPage, history: historyPage,
     iiko: iikoPage, smtp: mailPage, monitor: monitorPage};
   for (const link of document.querySelectorAll(".nav [data-page]")) {
     if (link.dataset.page === ui.page) link.setAttribute("aria-current", "page");
@@ -176,7 +176,7 @@ function pointsPage() {
   const latest = points.map(point => point.today.checked_at).filter(Boolean).sort().at(-1);
   return pageHead(overview ? "Открытие точек" : labels.points, subtitle,
     button("check-all", "Проверить сейчас", {icon: "refresh"}) + button("point-new", "Добавить точку", {icon: "plus", kind: "primary"})) +
-    scores + `<section class="card">
+    scores + dutyNotice() + `<section class="card">
     <div class="card-head"><div class="card-headline"><h2>Точки сети</h2><span class="count">${points.length}</span></div>
       <div class="table-controls">${search("Поиск точки")}${overview ? "" : selectFilter(filters)}</div></div>
     <div class="table-wrap"><table class="point-table" aria-label="Точки сети"><thead><tr>
@@ -213,6 +213,71 @@ function pointRows() {
         ${iconButton("point-edit", "Редактировать точку", "right", point.id)}</div></td>
     </tr>`;
   }).join("") || `<tr><td colspan="6" class="empty-cell">${empty("search", "Точки не найдены", "Измените поиск или фильтр.")}</td></tr>`;
+}
+function dutyNotice() {
+  const {duties, now, people} = ui.snapshot;
+  const today = now.slice(0, 10);
+  const current = duties.find(duty => duty.start <= today && today <= duty.end);
+  if (!current) return "";
+  const person = people.find(item => item.id === current.person && item.active);
+  const message = person ? `Дежурный ТУ по всей сети до ${reportDate(current.end)} включительно — ${esc(person.name)}. Обычная авторассылка по точкам приостановлена.`
+    : "Дежурный недоступен. Назначьте другого ТУ, чтобы возобновить отправку.";
+  return `<div class="notice duty-notice">${icon("calendar")}<span>${message}</span>
+    <a href="#duties">График дежурств</a></div>`;
+}
+function dutiesPage() {
+  const {people, duties, now, monitor} = ui.snapshot;
+  const today = now.slice(0, 10);
+  const contacts = new Map(people.map(person => [person.id, person]));
+  const available = people.some(person => person.active);
+  const upcoming = duties.filter(duty => duty.end >= today);
+  const past = duties.filter(duty => duty.end < today).reverse();
+  function rows(items) {
+    return items.map(duty => {
+      const person = contacts.get(duty.person);
+      const period = [duty.start, ...(duty.end === duty.start ? [] : [duty.end])]
+        .map(day => day.split("-").reverse().join(".")).join(" — ");
+      const status = duty.end < today ? badge("Завершено") : !person?.active ? badge("Нет получателя", "red") :
+        duty.start > today ? badge("Запланировано", "blue") : badge("Сегодня", "green");
+      return `<tr data-action="duty-edit" data-id="${esc(duty.id)}">
+        <td><strong>${period}</strong></td>
+        <td class="wrap" data-label="Дежурный ТУ">${esc(person?.name)}<br><small class="muted">${esc(person?.email)}</small></td>
+        <td data-label="Статус">${status}</td>
+        <td><div class="table-end">${iconButton("duty-edit", "Изменить дежурство", "pencil", duty.id)}</div></td>
+      </tr>`;
+    }).join("");
+  }
+  function table(items) {
+    return `<div class="table-wrap"><table class="point-table duty-table"><thead><tr>
+      <th>Даты включительно, МСК</th><th>Дежурный ТУ</th><th>Статус</th><th><span class="sr-only">Действия</span></th>
+      </tr></thead><tbody>${rows(items)}</tbody></table></div>`;
+  }
+  return pageHead(labels.duties, "В дни дежурства только назначенный ТУ получает автоуведомления по всей сети.",
+    available ? button("duty-new", "Назначить дежурного", {icon: "plus", kind: "primary"}) :
+      '<a class="button primary" href="#people">Настроить получателей</a>') +
+    `<div class="stack">
+      ${monitor.enabled ? "" : '<p class="notice">Авторассылка на паузе. График можно настроить заранее. <a href="#monitor">К настройкам</a></p>'}
+      <section class="card"><div class="card-head"><h2>Сегодня и далее</h2>${badge("Вся сеть", "", "store")}</div>
+      ${upcoming.length ? table(upcoming) : empty("calendar", "Дежурства не назначены", available ?
+        "Выберите получателя и укажите один день или период." : "Добавьте или включите получателя в разделе «Получатели».")}
+      <div class="table-foot">В остальные дни письма получают ответственные за свои точки. Привязки к точкам сохраняются.</div></section>
+      ${past.length ? `<details class="card"><summary>Завершённые дежурства · ${past.length}</summary>${table(past)}</details>` : ""}
+    </div>`;
+}
+function dutyForm(id) {
+  const {people, duties, now} = ui.snapshot;
+  const duty = duties.find(item => item.id === id);
+  const options = people.filter(person => person.active).map(person =>
+    `<option value="${esc(person.id)}" ${selected(person.id === duty?.person)}>${esc(person.name)} · ${esc(person.email)}</option>`).join("");
+  drawerView(id ? "Изменить дежурство" : "Назначить дежурного", "Все торговые точки · Московское время", `
+    <label>Дежурный ТУ<select name="person" required><option value="">Выберите получателя</option>${options}</select></label>
+    <div class="field-grid">
+      <label>Первый день<input type="date" name="start" required value="${esc(duty?.start || now.slice(0, 10))}"></label>
+      <label>Последний день включительно<input type="date" name="end" value="${duty && duty.start !== duty.end ? esc(duty.end) : ""}"></label>
+    </div>
+    <p class="hint">Для дежурства на один день оставьте вторую дату пустой. На каждую дату можно назначить только одного ТУ.</p>
+    <p class="notice">В эти дни письма об опоздании или отсутствии смены получит только дежурный. После дежурства обычная рассылка возобновится автоматически.</p>`,
+    {form: "duty", id, submit: "Сохранить", extra: removeButton("duties", id)});
 }
 function peoplePage() {
   const list = ui.snapshot.people;
@@ -449,17 +514,19 @@ function imapCard(imap) {
 }
 function monitorPage() {
   const options = ui.snapshot.monitor;
-  const {smtp, points, people} = ui.snapshot;
-  const ready = Boolean(smtp.host && points.some(point => point.active && point.people.some(
-    id => people.find(person => person.id === id)?.active)));
-  return pageHead(labels.monitor, "Правила проверки и отправки оповещений по московскому времени") +
+  const {smtp, points, people, duties, now} = ui.snapshot;
+  const scheduled = duties.some(duty => duty.end >= now.slice(0, 10) &&
+    people.some(person => person.id === duty.person && person.active));
+  const ready = Boolean(smtp.host && points.some(point => point.active && (scheduled || point.people.some(
+    id => people.find(person => person.id === id)?.active))));
+  return pageHead(labels.monitor, "Правила проверки и отправки оповещений по московскому времени") + dutyNotice() +
     `<div class="settings-grid narrow"><section class="card"><div class="card-head"><h2>Параметры контроля</h2>
       ${badge(options.enabled ? "Включена" : "На паузе", options.enabled ? "green" : "")}</div>
       <form class="card-body stack" data-form="monitor">
         <div class="error-box" data-error role="alert"></div>
         <label class="check check-block"><input name="enabled" type="checkbox" ${checked(options.enabled)}>
-          <span><strong>Отправлять автоматически</strong><small>Письмо об опоздании или отсутствии смены получают закреплённые ответственные.</small></span></label>
-        ${ready ? "" : `<p class="notice">Для включения добавьте SMTP, активную точку и её получателей.</p>`}
+          <span><strong>Отправлять автоматически</strong><small>В дни дежурств письма получает только дежурный ТУ, в остальные дни — ответственные за точки.</small></span></label>
+        ${ready ? "" : `<p class="notice">Для включения добавьте SMTP, активную точку и назначьте получателей или дежурного ТУ.</p>`}
         <p class="notice">Запрос смены доступен через 15 минут после открытия по графику.</p>
         <div class="field-grid">
           <label>Интервал проверки, сек<input name="poll_seconds" type="number" min="5" max="300" required value="${options.poll_seconds}"></label>
@@ -671,6 +738,8 @@ async function handleForm(form) {
   switch (form.dataset.form) {
     case "server":
       return saveEntity("servers", id, Object.fromEntries(values));
+    case "duty":
+      return saveEntity("duties", id, Object.fromEntries(values));
     case "person":
       return saveEntity("people", id, {name: values.get("name"), email: values.get("email"), active: values.has("active"),
         points: values.getAll("point")});
@@ -728,8 +797,12 @@ async function loadDepartments(form) {
 }
 async function remove(action, id) {
   const entity = action.slice("delete-".length);
-  const target = {points: "торговую точку", people: "получателя", servers: "подключение iiko"}[entity];
-  if (!window.confirm(`Удалить ${target}?`)) return;
+  const target = {points: "торговую точку", people: "получателя", duties: "дежурство", servers: "подключение iiko"}[entity];
+  const today = ui.snapshot.now.slice(0, 10);
+  const activeDuty = entity === "duties" && ui.snapshot.duties.some(duty =>
+    duty.id === id && duty.start <= today && today <= duty.end);
+  if (!window.confirm(activeDuty ? "Удалить текущее дежурство? Обычная рассылка по точкам возобновится сразу." :
+    `Удалить ${target}?`)) return;
   await api(`/${entity}/${id}`, "DELETE");
   drawer.close();
   await refresh();
@@ -747,6 +820,8 @@ const actions = {
   "point-new": () => pointForm(),
   "point-edit": id => pointForm(id),
   "point-mail": mailForm,
+  "duty-new": () => dutyForm(),
+  "duty-edit": dutyForm,
   "person-new": () => personForm(),
   "person-edit": personForm,
   "server-new": () => connectionForm(),
@@ -912,6 +987,6 @@ refresh().catch(error => {
   content.innerHTML = `<section class="card">${empty("alert", "Панель не загрузилась", error.message, button("refresh", "Повторить"))}</section>`;
 });
 setInterval(() => {
-  if (ui.snapshot && !drawer.open && ["overview", "points", "history"].includes(ui.page) &&
-      !["INPUT", "SELECT"].includes(document.activeElement.tagName)) refresh().catch(() => {});
+  if (ui.snapshot && !drawer.open && ["overview", "points", "history", "duties"].includes(ui.page) &&
+      !content.querySelector("details[open]") && !["INPUT", "SELECT"].includes(document.activeElement.tagName)) refresh().catch(() => {});
 }, 20000);

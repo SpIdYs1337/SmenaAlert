@@ -60,6 +60,20 @@ def text(data: dict, key: str, label: str, *, required: bool = True, limit: int 
     return value
 
 
+def duty_settings(data: dict) -> dict:
+    person = text(data, "person", "Дежурный ТУ")
+    start = text(data, "start", "Первый день", limit=10)
+    end = text(data, "end", "Последний день", required=False, limit=10) or start
+    try:
+        if any(date.fromisoformat(day).isoformat() != day for day in (start, end)):
+            raise ValueError
+    except ValueError:
+        raise InputError("Проверьте даты дежурства.") from None
+    if end < start:
+        raise InputError("Последний день дежурства не может быть раньше первого.")
+    return {"person": person, "start": start, "end": end}
+
+
 def number(value, label: str, low: int, high: int) -> int:
     if type(value) is not int or not low <= value <= high:
         raise InputError(f"Поле «{label}» должно быть от {low} до {high}.")

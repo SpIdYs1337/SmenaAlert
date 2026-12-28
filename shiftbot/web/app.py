@@ -15,7 +15,8 @@ from ..config import ConfigError, MSK
 from ..iiko import IikoError
 from .mail import MailError
 from .service import Service, can_check_receipt
-from .settings import InputError, email_address, flag, iiko_settings, list_ids, number, point_settings, smtp_settings, text
+from .settings import (InputError, duty_settings, email_address, flag, iiko_settings, list_ids, number,
+                       point_settings, smtp_settings, text)
 from .statistics import opening_statistics, openings_on_day
 
 
@@ -229,8 +230,11 @@ def create_app(service: Service, *, admin: str, password: str, secure_cookie=Fal
         if settings["enabled"] and not previous["enabled"]:
             if not db.get_setting("smtp"):
                 raise InputError("Сохраните настройки SMTP, чтобы включить авторассылку.")
-            if not any(point["active"] and db.targets(point["id"]) for point in db.list("points")):
-                raise InputError("Добавьте активную точку и закрепите за ней получателя.")
+            today = service.now().astimezone(MSK).date().isoformat()
+            active = {person["id"] for person in db.list("people") if person["active"]}
+            scheduled = any(duty["end"] >= today and duty["person"] in active for duty in db.duties())
+            if not any(point["active"] and (scheduled or db.targets(point["id"])) for point in db.list("points")):
+                raise InputError("Добавьте активную точку и назначьте получателя или дежурного ТУ.")
         db.save_setting("monitor", settings)
         return jsonify(ok=True)
 
@@ -247,6 +251,15 @@ def create_app(service: Service, *, admin: str, password: str, secure_cookie=Fal
         ids = service.queue_manual(point, list_ids(payload, "people"), subject, body)
         return jsonify(ids=ids), 202
 
+    @app.post("/api/duties")
+    @app.route("/api/duties/<item_id>", methods=["PUT", "DELETE"])
+    def edit_duty(item_id=None):
+        if request.method == "DELETE":
+            db.delete_duty(item_id)
+            return jsonify(ok=True)
+        saved = db.save_duty(duty_settings(data()), item_id)
+        return jsonify(id=saved), 200 if item_id else 201
+
     @app.post("/api/<entity>")
     @app.route("/api/<entity>/<item_id>", methods=["PUT", "DELETE"])
     def edit(entity, item_id=None):
@@ -256,7 +269,7 @@ def create_app(service: Service, *, admin: str, password: str, secure_cookie=Fal
         if before is None:
             abort(404)
         if request.method == "DELETE":
-            db.delete(entity, item_id)
+            db.delete(entity, item_id, today=service.now().astimezone(MSK).date().isoformat())
             return jsonify(ok=True)
         payload, links = data(), None
         if entity == "servers":
@@ -269,7 +282,7 @@ def create_app(service: Service, *, admin: str, password: str, secure_cookie=Fal
             value = {"name": text(payload, "name", "Имя", required=False, limit=120) or email,
                      "email": email, "active": flag(payload, "active", True)}
             links = list_ids(payload, "points")
-        saved_id = db.save(entity, value, item_id, links)
+        saved_id = db.save(entity, value, item_id, links, today=service.now().astimezone(MSK).date().isoformat())
         if entity == "servers":
             db.save_setting(f"health:{saved_id}", None)
         return jsonify(id=saved_id), 200 if item_id else 201

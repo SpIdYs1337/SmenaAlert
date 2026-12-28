@@ -32,6 +32,11 @@ class Database:
                     person TEXT REFERENCES people(id) ON DELETE CASCADE,
                     PRIMARY KEY (point,person)
                 );
+                CREATE TABLE IF NOT EXISTS duties (
+                    id TEXT PRIMARY KEY, person TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                    start TEXT NOT NULL, end TEXT NOT NULL, CHECK (start <= end)
+                );
+                CREATE INDEX IF NOT EXISTS duties_period ON duties(end, start, person);
                 CREATE TABLE IF NOT EXISTS checks (
                     point TEXT REFERENCES points(id) ON DELETE CASCADE,
                     day TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (point,day)
@@ -100,14 +105,49 @@ class Database:
                 result.setdefault(row[0], []).append(row[1])
         return result
 
-    def targets(self, point: str) -> list[dict]:
+    def duties(self) -> list[dict]:
         with self.connection() as db:
-            people = [self._entry(row) for row in db.execute(
-                "SELECT people.id,people.data FROM people JOIN point_people ON people.id=person WHERE point=? ORDER BY email",
-                (point,))]
+            return [dict(row) for row in db.execute("SELECT * FROM duties ORDER BY start,end,id")]
+
+    def save_duty(self, value: dict, item_id: str | None = None) -> str:
+        params = {**value, "id": item_id or identifier()}
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            person = self._entry(db.execute("SELECT id,data FROM people WHERE id=:person", params).fetchone())
+            if not person or not person["active"]:
+                raise InputError("Выберите активного получателя.")
+            if db.execute("""SELECT 1 FROM duties WHERE id<>:id
+                             AND start<=:end AND end>=:start""", params).fetchone():
+                raise InputError("На эти даты уже назначен дежурный. Измените период или существующее дежурство.")
+            if item_id:
+                if not db.execute("UPDATE duties SET person=:person,start=:start,end=:end WHERE id=:id", params).rowcount:
+                    raise InputError("Дежурство уже удалено. Обновите список.")
+            else:
+                db.execute("INSERT INTO duties (id,person,start,end) VALUES (:id,:person,:start,:end)", params)
+        return params["id"]
+
+    def delete_duty(self, item_id: str):
+        with self.connection() as db:
+            db.execute("DELETE FROM duties WHERE id=?", (item_id,))
+
+    def targets(self, point: str, *, auto_day: str | None = None) -> list[dict]:
+        with self.connection() as db:
+            people = [self._entry(row) for row in db.execute("""
+                WITH duty AS (SELECT person FROM duties WHERE ? BETWEEN start AND end)
+                SELECT id,data FROM people WHERE id IN (
+                    SELECT person FROM duty
+                    UNION ALL
+                    SELECT person FROM point_people WHERE point=? AND NOT EXISTS (SELECT 1 FROM duty)
+                ) ORDER BY email""", (auto_day, point))]
         return [person for person in people if person["active"]]
 
-    def save(self, entity: str, value: dict, item_id: str | None = None, links: list[str] | None = None) -> str:
+    @staticmethod
+    def _check_duties(db, person: str, today: str):
+        if db.execute("SELECT 1 FROM duties WHERE person=? AND end>=?", (person, today)).fetchone():
+            raise InputError("Сначала переназначьте или удалите текущие и будущие дежурства этого получателя.")
+
+    def save(self, entity: str, value: dict, item_id: str | None = None, links: list[str] | None = None,
+             *, today: str = "") -> str:
         if entity not in ENTITIES:
             raise ValueError("Unexpected entity")
         is_update = item_id is not None
@@ -117,6 +157,8 @@ class Database:
             db.execute("BEGIN IMMEDIATE")
             if is_update and db.execute(f"SELECT 1 FROM {entity} WHERE id=?", (item_id,)).fetchone() is None:
                 raise InputError("Запись была удалена. Обновите список.")
+            if is_update and entity == "people" and not value["active"]:
+                self._check_duties(db, item_id, today)
             if entity == "points":
                 existing = db.execute("SELECT data FROM points WHERE server=? AND id<>?", (value["server"], item_id))
                 scope = (value["department_id"], value["group_id"], set(value["registers"]))
@@ -139,10 +181,13 @@ class Database:
                 db.executemany("INSERT INTO point_people VALUES (?,?)", ((point, item_id) for point in links))
         return item_id
 
-    def delete(self, entity: str, item_id: str):
+    def delete(self, entity: str, item_id: str, *, today: str = ""):
         if entity not in ENTITIES:
             raise ValueError("Unexpected entity")
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if entity == "people":
+                self._check_duties(db, item_id, today)
             if entity == "servers" and db.execute("SELECT 1 FROM points WHERE server=?", (item_id,)).fetchone():
                 raise InputError("Сначала перенесите точки на другое подключение.")
             db.execute(f"DELETE FROM {entity} WHERE id=?", (item_id,))
