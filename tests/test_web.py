@@ -229,6 +229,91 @@ class WebPanelTests(unittest.TestCase):
         self.assertEqual(self.db.checks("2026-11-18")[arbat]["status"], "late_open")
         self.assertEqual([item["kind"] for item in self.db.history()], ["auto"])
 
+    def test_holiday_hours_override_the_week_per_point_and_resume_after_sunday(self):
+        server = self.configure()
+        target = self.point(server, "Арбат", [], 1)
+        other = self.point(server, "Сокол", [], 2)
+        point = self.db.get("points", target)
+        point["week"]["sat"] = "off"
+        period = {"start": "2026-12-31", "end": "2027-01-03", "weekdays": "10:30", "weekend": "12:00"}
+        self.write("PUT", f"/points/{target}", {**point, "holidays": [period]})
+        self.current = datetime(2026, 12, 30, 8, 0, tzinfo=MSK)
+        for day, expected in enumerate(("09:00", "10:30", "10:30", "12:00", "12:00", "09:00")):
+            views = {p["id"]: p["today"] for p in self.service.views()}
+            self.assertEqual(views[target]["deadline"][11:16], expected)
+            self.assertEqual(views[target]["holiday"], 1 <= day <= 4)
+            self.assertEqual(views[other]["deadline"][11:16], "09:00")
+            self.assertFalse(views[other]["holiday"])
+            self.current += timedelta(days=1)
+        self.assertEqual(self.db.get("points", target)["week"], point["week"])
+
+    def test_holiday_check_delay_closed_days_duty_and_stale_mail(self):
+        server = self.configure()
+        assigned = self.add_person("Анна", "anna@example.org")
+        duty = self.add_person("Иван", "ivan@example.org")
+        target = self.point(server, "Арбат", [assigned], 1)
+        self.write("PUT", "/monitor", {"enabled": True})
+        self.current = datetime(2027, 1, 1, 9, 15, tzinfo=MSK)
+        self.write("POST", "/duties", {"person": duty, "start": "2027-01-01", "end": "2027-01-03"}, 201)
+        asyncio.run(self.service.check())
+        self.assertEqual(self.db.history()[0]["status"], "queued")
+        point = self.db.get("points", target)
+        period = {"start": "2027-01-01", "end": "2027-01-03", "weekdays": "11:30", "weekend": "off"}
+        self.write("PUT", f"/points/{target}", {**point, "people": [assigned], "holidays": [period]})
+        asyncio.run(self.service.deliver())
+        self.assertEqual(self.db.history()[0]["status"], "cancelled")
+        self.current = self.current.replace(hour=11, minute=44, second=59)
+        self.assertEqual(asyncio.run(self.service.check(force=True)), 0)
+        self.current += timedelta(seconds=1)
+        self.shifts["Арбат"] = [Shift(1, self.current.replace(minute=35))]
+        self.assertEqual(asyncio.run(self.service.check()), 1)
+        asyncio.run(self.service.deliver())
+        self.assertEqual(len(self.smtp.messages), 1)
+        self.assertEqual(self.smtp.messages[0][0], "ivan@example.org")
+        self.assertIn("11:30:00", self.smtp.messages[0][2])
+        self.assertEqual(self.client.get("/api/statistics?days=1").json["totals"]["average_delay_seconds"], 300)
+        for day in (2, 3):
+            self.current = self.current.replace(day=day, hour=18)
+            self.assertEqual(self.service.views()[0]["today"]["status"], "day_off")
+            self.assertEqual(asyncio.run(self.service.check()), 0)
+            self.assertEqual(asyncio.run(self.service.check(force=True)), 0)
+        self.assertEqual(len(self.smtp.messages), 1)
+
+    def test_legacy_dates_are_editable_single_day_periods_after_upgrade(self):
+        server = self.configure()
+        target = self.point(server, "Арбат", [], 1)
+        legacy = self.db.get("points", target)
+        legacy.pop("holidays")
+        legacy["exceptions"] = {"2026-11-21": "off", "2026-11-18": "10:45"}
+        self.db.save("points", legacy, target)
+        point = self.client.get("/api/dashboard").json["points"][0]
+        self.assertNotIn("exceptions", point)
+        self.assertEqual(point["today"]["deadline"][11:16], "10:45")
+        self.assertEqual(point["holidays"], [
+            {"start": day, "end": day, "weekdays": value, "weekend": value}
+            for day, value in sorted(legacy["exceptions"].items())])
+        self.write("PUT", f"/points/{target}", point)
+        saved = Database(self.db.path).get("points", target)
+        self.assertEqual(saved["holidays"], point["holidays"])
+        self.assertNotIn("exceptions", saved)
+        self.current = self.current.replace(day=21)
+        self.assertEqual(self.service.views()[0]["today"]["status"], "day_off")
+        self.write("PUT", f"/points/{target}", {**point, "holidays": []})
+        self.assertEqual(self.service.views()[0]["today"]["deadline"][11:16], "09:00")
+
+    def test_holiday_validation_and_adjacent_periods(self):
+        server = self.configure()
+        target = self.point(server, "Арбат", [], 1)
+        point = self.db.get("points", target)
+        a = {"start": "2027-01-01", "end": "2027-01-07", "weekdays": "off", "weekend": "10:00"}
+        b = {**a, "start": "2027-01-08", "end": "2027-01-09"}
+        for bad in (None, {}, [None], [a, a], [a, {**b, "start": a["end"]}], [{**a, "end": "2026-12-31"}],
+                    [{**a, "end": "2027-02-29"}], [{**a, "weekdays": "24:00"}], [{**a, "weekend": None}]):
+            self.write("PUT", f"/points/{target}", {**point, "holidays": bad}, 400)
+        self.assertEqual(self.db.get("points", target), point)
+        self.write("PUT", f"/points/{target}", {**point, "holidays": [b, a]})
+        self.assertEqual(self.db.get("points", target)["holidays"], [a, b])
+
     def test_date_changes_are_per_point_and_delay_checks_from_the_adjusted_schedule(self):
         server = self.configure()
         person = self.add_person("Анна", "anna@example.org")

@@ -267,7 +267,8 @@ function pointDetail(visible) {
   const state = point.today;
   const assigned = ui.snapshot.people.filter(person => point.people.includes(person.id) && person.active);
   return `<section class="card record-detail" tabindex="-1"><div class="card-head"><h2>${esc(point.name)}</h2>${listButton()}</div><div class="card-body stack">
-    <div>${badge(...(statusLabels[state.status] || statusLabels.unknown))}</div>
+    <div class="row">${badge(...(statusLabels[state.status] || statusLabels.unknown))}
+      ${state.holiday ? badge("Праздничный график", "blue", "calendar") : ""}</div>
     <dl class="profile-facts"><div><dt>По графику</dt><dd>${time(state.deadline)}</dd></div><div><dt>Открыта</dt><dd>${time(state.opened_at)}</dd></div>
     <div><dt>Проверка с</dt><dd>${time(state.check_at)}</dd></div><div><dt>Последняя проверка</dt><dd>${time(state.checked_at)}</dd></div>
     <div><dt>Ответственные</dt><dd>${assigned.length ? assigned.map(person => esc(person.name)).join(", ") : "Не назначены"}</dd></div></dl>
@@ -721,17 +722,55 @@ function weekRows(week) {
       <label class="check"><input type="checkbox" name="off-${key}" data-disable-time ${checked(off)}>Выходной</label></div>`;
   }).join("");
 }
-function exceptionRow(day = "", value = "09:00") {
+function periodTitle(start, end) {
+  const format = day => day.split("-").reverse().join(".");
+  if (!start) return "Новый период";
+  return end && end !== start ? `${format(start)} — ${format(end)}` : format(start);
+}
+function holidayHours(key, label, days, value) {
   const off = value === "off";
-  return `<div class="exception-row"><input type="date" aria-label="Дата разового изменения" required value="${esc(day)}">
-    <input type="time" aria-label="Время открытия на выбранную дату" value="${off ? "09:00" : esc(value)}" required ${disabled(off)}>
-    <label class="check"><input type="checkbox" data-disable-time ${checked(off)}>Выходной</label>
-    ${iconButton("exception-remove", "Удалить разовое изменение", "close", "")}</div>`;
+  return `<div class="schedule-row" data-hours="${key}">
+    <span class="schedule-day">${label} <small class="muted">${days}</small></span>
+    <input type="time" aria-label="${label} — праздничное открытие" value="${off ? "09:00" : esc(value)}" required ${disabled(off)}>
+    <label class="check"><input type="checkbox" aria-label="${label} — закрыто" data-disable-time ${checked(off)}>Закрыто</label>
+  </div>`;
+}
+function holidayRow(period) {
+  const {start = "", end = "", weekdays, weekend} = period;
+  const today = ui.snapshot.now.slice(0, 10);
+  return `<details class="holiday-period" ${!start || (start <= today && today <= end) ? "open" : ""}>
+    <summary>${esc(periodTitle(start, end))}</summary>
+    <div class="field-grid">
+      <label>Начало<input type="date" data-start required value="${esc(start)}"></label>
+      <label>Конец включительно<input type="date" data-end required min="${esc(start)}" value="${esc(end)}"></label>
+    </div>
+    <div class="schedule">
+      ${holidayHours("weekdays", "Будни", "Пн–Пт", weekdays)}
+      ${holidayHours("weekend", "Выходные", "Сб–Вс", weekend)}
+    </div>
+    ${button("holiday-remove", "Удалить период", {kind: "subtle danger", icon: "close"})}
+  </details>`;
+}
+function addHoliday(form) {
+  const readDay = day => form.elements[`off-${day}`].checked ? "off" : form.elements[`time-${day}`].value;
+  const list = form.querySelector("#holidays");
+  list.insertAdjacentHTML("afterbegin", holidayRow({weekdays: readDay("mon"), weekend: readDay("sat")}));
+  list.firstElementChild.querySelector("[data-start]").focus({preventScroll: true});
+  list.firstElementChild.scrollIntoView({block: "nearest"});
+}
+function holidayPayload(row) {
+  const hours = key => {
+    const group = row.querySelector(`[data-hours="${key}"]`);
+    return group.querySelector("[type=checkbox]").checked ? "off" : group.querySelector("[type=time]").value;
+  };
+  return {start: row.querySelector("[data-start]").value, end: row.querySelector("[data-end]").value,
+    weekdays: hours("weekdays"), weekend: hours("weekend")};
 }
 function pointStatus(point) {
   const current = point.today;
   if (!current) return "";
-  return `<dl class="point-facts" aria-label="Открытие сегодня по московскому времени">
+  return `${current.holiday ? `<div>${badge("Праздничный график", "blue", "calendar")}</div>` : ""}
+    <dl class="point-facts" aria-label="Открытие сегодня по московскому времени">
     <div><dt>Статус</dt><dd>${badge(...(statusLabels[current.status] || statusLabels.unknown))}</dd></div>
     <div><dt>По графику · МСК</dt><dd class="tabular">${time(current.deadline)}</dd></div>
     <div><dt>Открыта · МСК</dt><dd class="tabular">${time(current.opened_at)}</dd></div>
@@ -771,9 +810,10 @@ function pointForm(id) {
       ${id ? "" : connectionFields}
     </section>
     <section class="form-section"><h3>Обычная неделя · МСК</h3><div class="schedule">${weekRows(point.week)}</div></section>
-    <section class="form-section"><div class="row"><h3 class="grow">Разовое изменение</h3>${button("exception-add", "Добавить дату", {icon: "plus"})}</div>
-      <p class="hint">Укажите другое время открытия по МСК или выходной на выбранную дату.</p>
-      <div class="exception-list" id="exceptions">${Object.entries(point.exceptions || {}).sort().map(([day, value]) => exceptionRow(day, value)).join("")}</div></section>
+    <section class="form-section"><div class="row holiday-heading"><h3 class="grow">Праздничный график · МСК</h3>
+      ${button("holiday-add", "Добавить период", {icon: "plus"})}</div>
+      <p class="hint">В выбранные даты этот график заменяет обычную неделю. Для одного дня укажите одинаковые даты.</p>
+      <div id="holidays">${(point.holidays || []).map(holidayRow).join("")}</div></section>
     <section class="form-section"><h3>Получатели</h3>
       ${checklist(ui.snapshot.people, "person", point.people || [], "Добавьте email в разделе «Получатели».",
         person => person.active ? person.email : `${person.email} · На паузе`)}</section>
@@ -817,18 +857,13 @@ function pointPayload(form, values) {
   const week = Object.fromEntries(Object.keys(days).map(day => [
     day, values.has(`off-${day}`) ? "off" : values.get(`time-${day}`),
   ]));
-  const exceptions = {};
-  for (const row of form.querySelectorAll(".exception-row")) {
-    const day = row.querySelector("[type=date]").value;
-    if (Object.hasOwn(exceptions, day)) throw new Error("Для одной даты можно задать только одно исключение.");
-    exceptions[day] = row.querySelector("[type=checkbox]").checked ? "off" : row.querySelector("[type=time]").value;
-  }
+  const holidays = Array.from(form.querySelectorAll(".holiday-period"), holidayPayload);
   const registerText = values.get("registers").trim();
   if (registerText && !/^\d+(?:\s*,\s*\d+)*$/.test(registerText)) throw new Error("Укажите номера касс через запятую.");
   const registers = registerText ? registerText.split(",").map(Number) : [];
   return {name: values.get("name"), server: values.get("server"), department_id: values.get("department_id"),
     group_id: values.get("group_id"), active: values.has("active"), require_all_registers: values.has("require_all_registers"),
-    week, exceptions, registers, people: values.getAll("person")};
+    week, holidays, registers, people: values.getAll("person")};
 }
 async function saveEntity(entity, id, payload) {
   await api(`/${entity}${id ? "/" + id : ""}`, id ? "PUT" : "POST", payload);
@@ -968,8 +1003,8 @@ const actions = {
   "check-all": () => runCheck(),
   "check-point": runCheck,
   departments: (_, node) => loadDepartments(node.closest("form")),
-  "exception-add": (_, node) => node.closest("form").querySelector("#exceptions").insertAdjacentHTML("beforeend", exceptionRow()),
-  "exception-remove": (_, node) => node.closest(".exception-row").remove(),
+  "holiday-add": (_, node) => addHoliday(node.closest("form")),
+  "holiday-remove": (_, node) => node.closest(".holiday-period").remove(),
   "server-probe": async id => {
     try {
       await api(`/servers/${id}/probe`, "POST");
@@ -1101,7 +1136,14 @@ document.addEventListener("change", event => {
     updateRows();
     content.querySelectorAll(".metric").forEach(item => item.setAttribute("aria-pressed", String(item.dataset.id === ui.filter)));
   } else if (node.hasAttribute("data-disable-time")) {
-    node.closest(".schedule-row, .exception-row").querySelector("input[type=time]").disabled = node.checked;
+    node.closest(".schedule-row").querySelector("input[type=time]").disabled = node.checked;
+  } else if (node.matches(".holiday-period input[type=date]")) {
+    const row = node.closest(".holiday-period");
+    const start = row.querySelector("[data-start]").value;
+    const end = row.querySelector("[data-end]");
+    end.min = start;
+    if (node.hasAttribute("data-start") && !end.value) end.value = start;
+    row.querySelector("summary").textContent = periodTitle(start, end.value);
   } else if (node.id === "department-choice" && node.value) {
     node.closest("form").elements.department_id.value = node.value;
   } else if (node.name === "server" && node.closest("[data-form=point]")) {

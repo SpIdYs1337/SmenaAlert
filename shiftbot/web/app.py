@@ -346,6 +346,11 @@ def create_app(service: Service, *, admin: str, password: str, secure_cookie=Fal
         if entity == "servers":
             value = iiko_settings(payload, before, service.vault)
         elif entity == "points":
+            if "holidays" not in payload and "exceptions" not in payload:
+                payload["holidays"] = before.get("holidays", [])
+                payload["exceptions"] = before.get("exceptions", {})
+            elif "holidays" not in payload and before.get("holidays"):
+                raise InputError("Обновите страницу, чтобы сохранить праздничный график.")
             value = point_settings(payload)
             links = list_ids(payload, "people")
         else:

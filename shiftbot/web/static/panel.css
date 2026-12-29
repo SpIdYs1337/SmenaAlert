@@ -269,8 +269,12 @@ textarea { min-height: 82px; resize: vertical; }
 .schedule-row:last-child { border-bottom: 0; }
 .schedule-row input:not([type=checkbox]) { min-height: 32px; }
 .schedule-day { color: var(--ink); font-size: 13px; }
-.exception-row { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(90px, 1fr) auto auto; gap: 6px; align-items: center; }
-.exception-list { display: grid; gap: 7px; }
+#holidays:empty { display: none; }
+.holiday-period + .holiday-period { margin-top: 10px; }
+.holiday-period .schedule { margin-top: 12px; }
+.holiday-period .schedule-day small { display: inline-block; margin-left: 4px; white-space: nowrap; }
+.holiday-period .button { margin-top: 6px; min-height: 32px; font-size: 13px; }
+.holiday-period summary { font-variant-numeric: tabular-nums; }
 details { border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; }
 details[open] .field-grid { margin-top: 12px; }
 summary { cursor: pointer; color: var(--ink); font-weight: 610; }
@@ -342,13 +346,17 @@ summary { cursor: pointer; color: var(--ink); font-weight: 610; }
   .card-head, .card-body, .drawer-body, .drawer-head, .drawer-foot { padding-inline: 13px; }
   .field-grid { grid-template-columns: minmax(0, 1fr); }
   .schedule-row { grid-template-columns: minmax(66px, 1fr) 104px 74px; }
-  .exception-row { grid-template-columns: repeat(2, minmax(0, 1fr)) 36px; }
-  .exception-row .check { grid-column: 1 / 3; grid-row: 2; }
-  .exception-row > button { grid-column: 3; grid-row: 1; }
+  .holiday-heading .grow { flex-basis: 210px; }
+  .holiday-period .schedule-row { grid-template-columns: minmax(0, 1fr) 120px 80px; gap: 5px; padding-inline: 5px; }
+  .holiday-period .schedule-day small { display: block; margin-left: 0; }
   .drawer { border-radius: 0; }
   .stats-score { padding: 12px; }
   .stats-day { grid-template-columns: 54px minmax(0, 1fr) 52px 14px; gap: 6px; font-size: 13px; }
   .stats-legend-rate { width: 100%; justify-content: end; }
+}
+@media (max-width: 364px) {
+  .holiday-period .schedule-row { grid-template-columns: minmax(0, 1fr) 124px; }
+  .holiday-period .check { grid-column: 2; }
 }
 @media (pointer: coarse) {
   .metric, .module-nav a, .section-nav a, .section-nav button, .mobile-nav, .stats-day { min-height: 44px; }

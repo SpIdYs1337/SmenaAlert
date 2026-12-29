@@ -29,6 +29,8 @@ def opening_time(outlet: Outlet, day: date, store: ScheduleOverrides | None = No
     value = store.override(outlet.id, iso) if store else None
     if value is None:
         value = outlet.exceptions.get(iso)
+    if value is None and (period := outlet.holiday_on(day)):
+        value = period["weekdays" if day.weekday() < 5 else "weekend"]
     if value is None and store:
         value = store.override(outlet.id, weekday)
     if value is None:

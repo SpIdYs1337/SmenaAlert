@@ -246,7 +246,8 @@ class Service:
         links = self.db.links()
         points = []
         for point in self.db.list("points"):
-            scheduled = opening_time(as_outlet(point), now.date())
+            outlet = as_outlet(point)
+            scheduled = opening_time(outlet, now.date())
             deadline = datetime.combine(now.date(), scheduled, MSK) if scheduled is not None else None
             check_at = deadline + SHIFT_CHECK_DELAY if deadline is not None else None
             saved = checks.get(point["id"], {})
@@ -255,8 +256,10 @@ class Service:
             status = "paused" if not point["active"] else "day_off" if deadline is None else saved.get("status")
             if not status:
                 status = "waiting" if now < check_at else "unknown"
-            points.append({**point, "people": links.get(point["id"], []), "today": {
-                **saved, "status": status, "deadline": stamp(deadline) if deadline else None,
+            point.pop("exceptions", None)
+            points.append({**point, "holidays": list(outlet.holidays), "people": links.get(point["id"], []), "today": {
+                **saved, "holiday": outlet.holiday_on(now.date()) is not None,
+                "status": status, "deadline": stamp(deadline) if deadline else None,
                 "check_at": stamp(check_at) if check_at else None,
             }})
         return points

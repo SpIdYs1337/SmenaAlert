@@ -179,20 +179,49 @@ def iiko_settings(data: dict, before: dict, vault: Vault) -> dict:
     return result
 
 
+def legacy_periods(exceptions: dict) -> list[dict]:
+    # Old points are read without rewriting the database or invalidating pending checks.
+    return [{"start": day, "end": day, "weekdays": value, "weekend": value}
+            for day, value in sorted(exceptions.items())]
+
+
+def holiday_settings(data: dict) -> list[dict]:
+    periods = data.get("holidays", [])
+    exceptions = data.get("exceptions", {})
+    if not isinstance(periods, list) or not isinstance(exceptions, dict):
+        raise InputError("Проверьте праздничный график.")
+    result = []
+    for period in periods + legacy_periods(exceptions):
+        if not isinstance(period, dict):
+            raise InputError("Проверьте праздничный период.")
+        start = text(period, "start", "Первый день", limit=10)
+        end = text(period, "end", "Последний день", limit=10)
+        try:
+            if any(date.fromisoformat(day).isoformat() != day for day in (start, end)):
+                raise ValueError
+        except ValueError:
+            raise InputError("Проверьте даты праздничного периода.") from None
+        if start > end:
+            raise InputError("Конец праздничного периода не может быть раньше начала.")
+        item = {"start": start, "end": end}
+        for key in ("weekdays", "weekend"):
+            value = period.get(key)
+            clock(value)
+            item[key] = value
+        result.append(item)
+    result.sort(key=lambda item: item["start"])
+    for previous, current in zip(result, result[1:]):
+        if current["start"] <= previous["end"]:
+            day = date.fromisoformat(current["start"])
+            raise InputError(f"Праздничные периоды пересекаются {day:%d.%m.%Y}. Измените даты.")
+    return result
+
+
 def point_settings(data: dict) -> dict:
     week = data.get("week")
     if not isinstance(week, dict) or set(week) != set(DAYS):
         raise InputError("Укажите время или выходной для каждого дня недели.")
-    exceptions = data.get("exceptions", {})
-    if not isinstance(exceptions, dict) or len(exceptions) > 366:
-        raise InputError("Проверьте исключения из графика.")
-    for day, value in exceptions.items():
-        try:
-            if date.fromisoformat(day).isoformat() != day:
-                raise ValueError()
-        except (ValueError, TypeError):
-            raise InputError("Дата исключения должна быть в формате ГГГГ-ММ-ДД.") from None
-        clock(value)
+    holidays = holiday_settings(data)
     for value in week.values():
         clock(value)
     registers = data.get("registers", [])
@@ -207,12 +236,15 @@ def point_settings(data: dict) -> dict:
             "department_id": uuid_or_empty(text(data, "department_id", "UUID предприятия", limit=36)),
             "group_id": uuid_or_empty(text(data, "group_id", "UUID группы касс", required=False, limit=36)),
             "registers": registers, "require_all_registers": require_all, "week": week,
-            "exceptions": exceptions, "active": flag(data, "active", True)}
+            "holidays": holidays, "active": flag(data, "active", True)}
 
 
 def as_outlet(point: dict) -> Outlet:
+    holidays = point.get("holidays")
+    if holidays is None:
+        holidays = legacy_periods(point.get("exceptions", {}))
     return Outlet(point["id"], point["name"], point["server"], point["department_id"], point["group_id"],
-                  tuple(point["registers"]), point["require_all_registers"], point["week"], point["exceptions"])
+                  tuple(point["registers"]), point["require_all_registers"], point["week"], holidays=tuple(holidays))
 
 
 @dataclass(frozen=True)

@@ -81,7 +81,7 @@ def seed(service: Service):
     for index, (name, scheduled, opened, status, target_ids) in enumerate(SAMPLES):
         point = {"name": name, "server": server_id, "department_id": department(index), "group_id": "",
                  "registers": [], "require_all_registers": False, "week": dict.fromkeys(DAYS, scheduled),
-                 "exceptions": {}, "active": True}
+                 "holidays": [], "active": True}
         point_id = db.save("points", point, links=[ids[i] for i in target_ids])
         as_time = lambda value: stamp(datetime.combine(now.date(), time.fromisoformat(value), MSK))
         checked = {"status": status, "checked_at": stamp(now) if status != "waiting" else None,

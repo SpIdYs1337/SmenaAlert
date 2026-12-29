@@ -78,6 +78,11 @@ class Outlet:
     require_all_registers: bool = False
     week: dict[str, str] = field(default_factory=dict)
     exceptions: dict[str, str] = field(default_factory=dict)
+    holidays: tuple[dict[str, str], ...] = ()
+
+    def holiday_on(self, day: date) -> dict[str, str] | None:
+        iso = day.isoformat()
+        return next((period for period in self.holidays if period["start"] <= iso <= period["end"]), None)
 
 
 @dataclass(frozen=True)
