@@ -37,6 +37,12 @@ class Database:
                     start TEXT NOT NULL, end TEXT NOT NULL, CHECK (start <= end)
                 );
                 CREATE INDEX IF NOT EXISTS duties_period ON duties(end, start, person);
+                CREATE TABLE IF NOT EXISTS duty_points (
+                    duty TEXT NOT NULL REFERENCES duties(id) ON DELETE CASCADE,
+                    point TEXT NOT NULL REFERENCES points(id) ON DELETE CASCADE,
+                    PRIMARY KEY (duty,point)
+                );
+                CREATE INDEX IF NOT EXISTS duty_points_point ON duty_points(point);
                 CREATE TABLE IF NOT EXISTS checks (
                     point TEXT REFERENCES points(id) ON DELETE CASCADE,
                     day TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (point,day)
@@ -55,6 +61,7 @@ class Database:
             db.executescript(Path(__file__).with_name("workspace.sql").read_text(encoding="utf-8"))
             db.execute("BEGIN IMMEDIATE")
             migrations = {
+                "duties": {"all_points": "INTEGER NOT NULL DEFAULT 1 CHECK(all_points IN (0,1))"},
                 "deliveries": {"message_id": "TEXT"},
                 "employees": {"login_enabled": "INTEGER NOT NULL DEFAULT 1 CHECK(login_enabled IN (0,1))"},
                 "articles": {
@@ -161,26 +168,65 @@ class Database:
                 result.setdefault(row[0], []).append(row[1])
         return result
 
+    @staticmethod
+    def _duties(db, start=None, end=None) -> list[dict]:
+        # None covers the whole network, including points created later.
+        query = """SELECT d.*, dp.point FROM duties d LEFT JOIN duty_points dp ON dp.duty=d.id"""
+        if start is not None:
+            query += " WHERE d.end>=? AND d.start<=?"
+        rows = db.execute(query + " ORDER BY d.start,d.end,d.id,dp.point", (start, end) if start else ())
+        duties = {}
+        for row in rows:
+            if row["id"] not in duties:
+                duties[row["id"]] = {"id": row["id"], "person": row["person"], "start": row["start"],
+                                     "end": row["end"], "points": None if row["all_points"] else []}
+            if row["point"] is not None and not row["all_points"]:
+                duties[row["id"]]["points"].append(row["point"])
+        return list(duties.values())
+
     def duties(self) -> list[dict]:
         with self.connection() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM duties ORDER BY start,end,id")]
+            return self._duties(db)
 
-    def save_duty(self, value: dict, item_id: str | None = None) -> str:
-        params = {**value, "id": item_id or identifier()}
+    def save_duties(self, values: list[dict], item_id: str | None = None) -> list[str]:
+        if not values or (item_id and len(values) != 1):
+            raise InputError("Редактируйте одно назначение за раз.")
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            person = self._entry(db.execute("SELECT id,data FROM people WHERE id=:person", params).fetchone())
-            if not person or not person["active"]:
-                raise InputError("Выберите активного получателя.")
-            if db.execute("""SELECT 1 FROM duties WHERE id<>:id
-                             AND start<=:end AND end>=:start""", params).fetchone():
-                raise InputError("На эти даты уже назначен дежурный. Измените период или существующее дежурство.")
-            if item_id:
-                if not db.execute("UPDATE duties SET person=:person,start=:start,end=:end WHERE id=:id", params).rowcount:
-                    raise InputError("Дежурство уже удалено. Обновите список.")
-            else:
-                db.execute("INSERT INTO duties (id,person,start,end) VALUES (:id,:person,:start,:end)", params)
-        return params["id"]
+            existing = self._duties(db, values[0]["start"], values[0]["end"])
+            point_ids = {row[0] for row in db.execute("SELECT id FROM points")}
+            ids = []
+            for value in values:
+                person = self._entry(db.execute("SELECT id,data FROM people WHERE id=?", (value["person"],)).fetchone())
+                if not person or not person["active"]:
+                    raise InputError("Выберите активного получателя.")
+                if item_id and "points" not in value:
+                    previous = db.execute("SELECT all_points FROM duties WHERE id=?", (item_id,)).fetchone()
+                    if previous and not previous["all_points"]:
+                        raise InputError("Обновите страницу и выберите магазины дежурного.")
+                points = value.get("points")
+                if points is not None and (not points or not point_ids.issuperset(points)):
+                    raise InputError("Проверьте выбранные магазины. Возможно, точка была удалена.")
+                for other in existing:
+                    if other["id"] == item_id or other["person"] != person["id"]:
+                        continue
+                    if points is None or other["points"] is None or not set(points).isdisjoint(other["points"]):
+                        raise InputError(f'{person["name"]} уже дежурит по этим магазинам в выбранные даты.')
+                key = item_id or identifier()
+                params = {**value, "id": key, "all_points": int(points is None)}
+                if item_id:
+                    if not db.execute("""UPDATE duties SET person=:person,start=:start,end=:end,all_points=:all_points
+                                         WHERE id=:id""", params).rowcount:
+                        raise InputError("Дежурство уже удалено. Обновите список.")
+                    db.execute("DELETE FROM duty_points WHERE duty=?", (key,))
+                else:
+                    db.execute("""INSERT INTO duties (id,person,start,end,all_points)
+                                  VALUES (:id,:person,:start,:end,:all_points)""", params)
+                if points:
+                    db.executemany("INSERT INTO duty_points (duty,point) VALUES (?,?)", ((key, p) for p in points))
+                existing.append({**value, "id": key, "points": points})
+                ids.append(key)
+        return ids
 
     def delete_duty(self, item_id: str):
         with self.connection() as db:
@@ -189,12 +235,15 @@ class Database:
     def targets(self, point: str, *, auto_day: str | None = None) -> list[dict]:
         with self.connection() as db:
             people = [self._entry(row) for row in db.execute("""
-                WITH duty AS (SELECT person FROM duties WHERE ? BETWEEN start AND end)
+                WITH duty AS (
+                    SELECT person FROM duties d WHERE ? BETWEEN start AND end AND
+                        (d.all_points=1 OR EXISTS (SELECT 1 FROM duty_points WHERE duty=d.id AND point=?))
+                )
                 SELECT id,data FROM people WHERE id IN (
                     SELECT person FROM duty
                     UNION ALL
                     SELECT person FROM point_people WHERE point=? AND NOT EXISTS (SELECT 1 FROM duty)
-                ) ORDER BY email""", (auto_day, point))]
+                ) ORDER BY email""", (auto_day, point, point))]
         return [person for person in people if person["active"]]
 
     @staticmethod
@@ -247,6 +296,9 @@ class Database:
             if entity == "servers" and db.execute("SELECT 1 FROM points WHERE server=?", (item_id,)).fetchone():
                 raise InputError("Сначала перенесите точки на другое подключение.")
             db.execute(f"DELETE FROM {entity} WHERE id=?", (item_id,))
+            if entity == "points":
+                db.execute("""DELETE FROM duties WHERE all_points=0 AND
+                              NOT EXISTS (SELECT 1 FROM duty_points WHERE duty=duties.id)""")
 
     def checks(self, day: str) -> dict[str, dict]:
         with self.connection() as db:

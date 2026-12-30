@@ -266,37 +266,47 @@ function pointDetail(visible) {
   if (!point) return "";
   const state = point.today;
   const assigned = ui.snapshot.people.filter(person => point.people.includes(person.id) && person.active);
+  const duties = todayDuties().filter(duty => coversPoint(duty, point));
+  const onDuty = ui.snapshot.people.filter(person => duties.some(duty => duty.person === person.id));
   return `<section class="card record-detail" tabindex="-1"><div class="card-head"><h2>${esc(point.name)}</h2>${listButton()}</div><div class="card-body stack">
     <div class="row">${badge(...(statusLabels[state.status] || statusLabels.unknown))}
       ${state.holiday ? badge("Праздничный график", "blue", "calendar") : ""}</div>
     <dl class="profile-facts"><div><dt>По графику</dt><dd>${time(state.deadline)}</dd></div><div><dt>Открыта</dt><dd>${time(state.opened_at)}</dd></div>
     <div><dt>Проверка с</dt><dd>${time(state.check_at)}</dd></div><div><dt>Последняя проверка</dt><dd>${time(state.checked_at)}</dd></div>
-    <div><dt>Ответственные</dt><dd>${assigned.length ? assigned.map(person => esc(person.name)).join(", ") : "Не назначены"}</dd></div></dl>
+    <div><dt>Ответственные</dt><dd>${assigned.length ? assigned.map(person => esc(person.name)).join(", ") : "Не назначены"}</dd></div>
+    ${onDuty.length ? `<div><dt>Дежурные ТУ сегодня</dt><dd>${onDuty.map(person => esc(person.name)).join(", ")}</dd></div>` : ""}</dl>
     <div class="row">${button("point-edit","График точки",{icon:"pencil",id:point.id})}
     ${button("point-mail","Предпросмотр письма",{icon:"mail",id:point.id})}</div></div></section>`;
 }
 
+function coversPoint(duty, point) {
+  return duty.points === null || duty.points.includes(point.id);
+}
+function todayDuties() {
+  const today = ui.snapshot.now.slice(0, 10);
+  return ui.snapshot.duties.filter(duty => duty.start <= today && today <= duty.end);
+}
 function dutyNotice() {
-  const {duties, now, people} = ui.snapshot;
-  const today = now.slice(0, 10);
-  const current = duties.find(duty => duty.start <= today && today <= duty.end);
-  if (!current) return "";
-  const person = people.find(item => item.id === current.person && item.active);
-  const message = person ? `Дежурный ТУ по всей сети до ${reportDate(current.end)} включительно — ${esc(person.name)}. Обычная авторассылка по точкам приостановлена.`
-    : "Дежурный недоступен. Назначьте другого ТУ, чтобы возобновить отправку.";
-  return `<div class="notice duty-notice">${icon("calendar")}<span>${message}</span>
-    <a href="#duties">График дежурств</a></div>`;
+  const current = todayDuties();
+  if (!current.length) return "";
+  const {people, points} = ui.snapshot;
+  const names = people.filter(person => current.some(duty => duty.person === person.id)).map(person => person.name);
+  const covered = points.filter(point => current.some(duty => coversPoint(duty, point))).length;
+  return `<div class="notice duty-notice">${icon("calendar")}<span>Сегодня дежурят ${esc(names.join(", "))}.
+    Магазинов с дежурными — ${covered} из ${points.length}.</span><a href="#duties">График дежурств</a></div>`;
 }
 function dutiesPage() {
   const {people, duties, now, monitor} = ui.snapshot;
   const today = now.slice(0, 10);
   const contacts = new Map(people.map(person => [person.id, person]));
+  const stores = new Map(ui.snapshot.points.map(point => [point.id, point.name]));
   const available = people.some(person => person.active);
   const upcoming = duties.filter(duty => duty.end >= today);
   const past = duties.filter(duty => duty.end < today).reverse();
   function rows(items) {
     return items.map(duty => {
       const person = contacts.get(duty.person);
+      const names = duty.points?.map(id => stores.get(id)).filter(Boolean).sort((a,b) => a.localeCompare(b, "ru"));
       const period = [duty.start, ...(duty.end === duty.start ? [] : [duty.end])]
         .map(day => day.split("-").reverse().join(".")).join(" — ");
       const status = duty.end < today ? badge("Завершено") : !person?.active ? badge("Нет получателя", "red") :
@@ -304,6 +314,7 @@ function dutiesPage() {
       return `<tr data-action="duty-edit" data-id="${esc(duty.id)}">
         <td><strong>${period}</strong></td>
         <td class="wrap" data-label="Дежурный ТУ">${esc(person?.name)}<br><small class="muted">${esc(person?.email)}</small></td>
+        <td data-label="Магазины" class="wrap duty-scope">${names ? esc(names.join(", ")) : badge("Вся сеть", "", "store")}</td>
         <td data-label="Статус">${status}</td>
         <td><div class="table-end">${iconButton("duty-edit", "Изменить дежурство", "pencil", duty.id)}</div></td>
       </tr>`;
@@ -311,35 +322,85 @@ function dutiesPage() {
   }
   function table(items) {
     return `<div class="table-wrap"><table class="point-table duty-table"><thead><tr>
-      <th>Даты включительно, МСК</th><th>Дежурный ТУ</th><th>Статус</th><th><span class="sr-only">Действия</span></th>
+      <th>Даты включительно, МСК</th><th>Дежурный ТУ</th><th>Магазины</th><th>Статус</th><th><span class="sr-only">Действия</span></th>
       </tr></thead><tbody>${rows(items)}</tbody></table></div>`;
   }
-  return pageHead(labels.duties, "В дни дежурства только назначенный ТУ получает автоуведомления по всей сети.",
-    available ? button("duty-new", "Назначить дежурного", {icon: "plus", kind: "primary"}) :
+  return pageHead(labels.duties, "Назначьте одного или нескольких ТУ на выбранные магазины или всю сеть.",
+    available ? button("duty-new", "Назначить дежурных", {icon: "plus", kind: "primary"}) :
       '<a class="button primary" href="#people">Настроить получателей</a>') +
     `<div class="stack">
       ${monitor.enabled ? "" : '<p class="notice">Авторассылка на паузе. График можно настроить заранее. <a href="#monitor">К настройкам</a></p>'}
-      <section class="card"><div class="card-head"><h2>Сегодня и далее</h2>${badge("Вся сеть", "", "store")}</div>
+      <section class="card"><div class="card-head"><h2>Сегодня и далее</h2><span class="count">${upcoming.length}</span></div>
       ${upcoming.length ? table(upcoming) : empty("calendar", "Дежурства не назначены", available ?
         "Выберите получателя и укажите один день или период." : "Добавьте или включите получателя в разделе «Получатели».")}
-      <div class="table-foot">В остальные дни письма получают ответственные за свои точки. Привязки к точкам сохраняются.</div></section>
+      <div class="table-foot">Письма получают все дежурные магазина. Если их нет, письма идут обычным ответственным.</div></section>
       ${past.length ? `<details class="card"><summary>Завершённые дежурства · ${past.length}</summary>${table(past)}</details>` : ""}
     </div>`;
 }
-function dutyForm(id) {
-  const {people, duties, now} = ui.snapshot;
-  const duty = duties.find(item => item.id === id);
+function dutyGroup(duty, removable = false) {
+  const {people, points} = ui.snapshot;
+  const network = duty?.points === null;
+  const chosen = new Set(duty?.points || []);
   const options = people.filter(person => person.active).map(person =>
     `<option value="${esc(person.id)}" ${selected(person.id === duty?.person)}>${esc(person.name)} · ${esc(person.email)}</option>`).join("");
-  drawerView(id ? "Изменить дежурство" : "Назначить дежурного", "Все торговые точки · Московское время", `
-    <label>Дежурный ТУ<select name="person" required><option value="">Выберите получателя</option>${options}</select></label>
+  return `<section class="duty-group" aria-label="Назначение ТУ">
+    <div class="row"><label class="grow">Дежурный ТУ<select name="person" required>
+      <option value="">Выберите получателя</option>${options}</select></label>
+      ${removable ? iconButton("duty-remove", "Убрать дежурного", "close", "") : ""}</div>
+    <div class="row"><h3 class="grow">Магазины</h3><span class="muted tabular" data-selected aria-live="polite"></span></div>
+    ${points.length > 6 ? '<input type="search" data-store-search aria-label="Поиск магазина" placeholder="Поиск магазина" autocomplete="off">' : ""}
+    <div class="duty-stores">
+      <label class="check network-choice"><input type="checkbox" data-network ${checked(network)}>Вся сеть</label>
+      <div class="list-checks">${points.map(point => `<label class="check">
+        <input type="checkbox" name="store" value="${esc(point.id)}" ${checked(network || chosen.has(point.id))}>
+        <span class="wrap">${esc(point.name)}</span>${point.active ? "" : '<small>На паузе</small>'}</label>`).join("")}
+        <p class="hint" data-no-stores ${points.length ? "hidden" : ""}>${points.length ? "Магазины не найдены" : "Магазины ещё не добавлены"}</p>
+      </div>
+    </div>
+    <p class="hint" data-scope-hint></p>
+  </section>`;
+}
+function updateStoreSelection(group, changed) {
+  const network = group.querySelector("[data-network]");
+  const stores = [...group.querySelectorAll("[name=store]")];
+  if (changed === network) {
+    for (const box of stores) box.checked = network.checked;
+  }
+  const count = stores.filter(box => box.checked).length;
+  if (changed && changed !== network) network.checked = count === stores.length;
+  network.indeterminate = count > 0 && !network.checked;
+  group.querySelector("[data-selected]").textContent = `Выбрано ${count} из ${stores.length}`;
+  group.querySelector("[data-scope-hint]").textContent = network.checked ?
+    "Вся сеть включает и магазины, добавленные позже." :
+    "Выберите магазины или отметьте всю сеть. Поиск не ограничивает выбор всей сети.";
+}
+function dutyPayload(form, values) {
+  const assignments = Array.from(form.querySelectorAll(".duty-group"), group => {
+    const person = group.querySelector("[name=person]").value;
+    const points = group.querySelector("[data-network]").checked ? null :
+      Array.from(group.querySelectorAll("[name=store]:checked"), box => box.value);
+    if (points?.length === 0) {
+      group.scrollIntoView({block: "nearest"});
+      throw new Error("Выберите хотя бы один магазин для каждого дежурного.");
+    }
+    return {person, points};
+  });
+  return {start: values.get("start"), end: values.get("end"), assignments};
+}
+function dutyForm(id) {
+  const {duties, now} = ui.snapshot;
+  const duty = duties.find(item => item.id === id);
+  drawerView(id ? "Изменить дежурство" : "Назначить дежурных", "Даты включительно · Московское время", `
     <div class="field-grid">
       <label>Первый день<input type="date" name="start" required value="${esc(duty?.start || now.slice(0, 10))}"></label>
-      <label>Последний день включительно<input type="date" name="end" value="${duty && duty.start !== duty.end ? esc(duty.end) : ""}"></label>
+      <label>Последний день<input type="date" name="end" value="${duty && duty.start !== duty.end ? esc(duty.end) : ""}"></label>
+      <p class="hint full">Для дежурства на один день оставьте вторую дату пустой.</p>
     </div>
-    <p class="hint">Для дежурства на один день оставьте вторую дату пустой. На каждую дату можно назначить только одного ТУ.</p>
-    <p class="notice">В эти дни письма об опоздании или отсутствии смены получит только дежурный. После дежурства обычная рассылка возобновится автоматически.</p>`,
+    <div class="stack" id="assignments">${dutyGroup(duty)}</div>
+    ${id ? "" : button("duty-add", "Добавить дежурного", {icon: "plus"})}
+    <p class="notice">Если магазин выбран у нескольких ТУ, письмо получит каждый. По остальным магазинам рассылка останется обычной.</p>`,
     {form: "duty", id, submit: "Сохранить", extra: removeButton("duties", id)});
+  updateStoreSelection(drawer.querySelector(".duty-group"));
 }
 function peoplePage() {
   const list = ui.snapshot.people;
@@ -640,17 +701,17 @@ function imapCard(imap) {
 function monitorPage() {
   const options = ui.snapshot.monitor;
   const {smtp, points, people, duties, now} = ui.snapshot;
-  const scheduled = duties.some(duty => duty.end >= now.slice(0, 10) &&
-    people.some(person => person.id === duty.person && person.active));
-  const ready = Boolean(smtp.host && points.some(point => point.active && (scheduled || point.people.some(
-    id => people.find(person => person.id === id)?.active))));
+  const active = new Set(people.filter(person => person.active).map(person => person.id));
+  const scheduled = duties.filter(duty => duty.end >= now.slice(0, 10) && active.has(duty.person));
+  const ready = Boolean(smtp.host && points.some(point => point.active &&
+    (scheduled.some(duty => coversPoint(duty, point)) || point.people.some(id => active.has(id)))));
   return pageHead(labels.monitor, "Правила проверки и отправки оповещений по московскому времени") + dutyNotice() +
     `<div class="settings-grid narrow"><section class="card"><div class="card-head"><h2>Параметры контроля</h2>
       ${badge(options.enabled ? "Включена" : "На паузе", options.enabled ? "green" : "")}</div>
       <form class="card-body stack" data-form="monitor">
         <div class="error-box" data-error role="alert"></div>
         <label class="check check-block"><input name="enabled" type="checkbox" ${checked(options.enabled)}>
-          <span><strong>Отправлять автоматически</strong><small>В дни дежурств письма получает только дежурный ТУ, в остальные дни — ответственные за точки.</small></span></label>
+          <span><strong>Отправлять автоматически</strong><small>Для каждого магазина письма получают его дежурные ТУ. Если дежурных нет, действуют обычные назначения.</small></span></label>
         ${ready ? "" : `<p class="notice">Для включения добавьте SMTP, активную точку и назначьте получателей или дежурного ТУ.</p>`}
         <p class="notice">Запрос смены доступен через 15 минут после открытия по графику.</p>
         <div class="field-grid">
@@ -900,7 +961,7 @@ async function handleForm(form) {
     case "server":
       return saveEntity("servers", id, Object.fromEntries(values));
     case "duty":
-      return saveEntity("duties", id, Object.fromEntries(values));
+      return saveEntity("duties", id, dutyPayload(form, values));
     case "person":
       return saveEntity("people", id, {name: values.get("name"), email: values.get("email"), active: values.has("active"),
         points: values.getAll("point")});
@@ -962,7 +1023,7 @@ async function remove(action, id) {
   const today = ui.snapshot.now.slice(0, 10);
   const activeDuty = entity === "duties" && ui.snapshot.duties.some(duty =>
     duty.id === id && duty.start <= today && today <= duty.end);
-  if (!window.confirm(activeDuty ? "Удалить текущее дежурство? Обычная рассылка по точкам возобновится сразу." :
+  if (!window.confirm(activeDuty ? "Удалить это дежурство? В магазинах без других дежурных возобновится обычная рассылка." :
     `Удалить ${target}?`)) return;
   await api(`/${entity}/${id}`, "DELETE");
   drawer.close();
@@ -991,6 +1052,14 @@ const actions = {
   "point-mail": mailForm,
   "duty-new": () => dutyForm(),
   "duty-edit": dutyForm,
+  "duty-add": (_, node) => {
+    const list = node.closest("form").querySelector("#assignments");
+    list.insertAdjacentHTML("beforeend", dutyGroup(null, true));
+    updateStoreSelection(list.lastElementChild);
+    list.lastElementChild.querySelector("select").focus();
+    list.lastElementChild.scrollIntoView({block: "nearest"});
+  },
+  "duty-remove": (_, node) => node.closest(".duty-group").remove(),
   "person-new": () => personForm(),
   "person-edit": personForm,
   "server-new": () => connectionForm(),
@@ -1115,14 +1184,25 @@ function updateRows() {
   }
 }
 document.addEventListener("input", event => {
-  if (event.target.id === "table-search") {
+  if (event.target.matches("[data-store-search]")) {
+    const group = event.target.closest(".duty-group");
+    const text = event.target.value.trim().toLocaleLowerCase("ru");
+    let matches = 0;
+    for (const row of group.querySelectorAll(".list-checks .check")) {
+      row.hidden = !row.querySelector("span").textContent.toLocaleLowerCase("ru").includes(text);
+      if (!row.hidden) matches++;
+    }
+    group.querySelector("[data-no-stores]").hidden = matches > 0;
+  } else if (event.target.id === "table-search") {
     ui.query = event.target.value;
     updateRows();
   }
 });
 document.addEventListener("change", event => {
   const node = event.target;
-  if (node.hasAttribute("data-statistics-sort")) {
+  if (node.matches("[data-network], .duty-group [name=store]")) {
+    updateStoreSelection(node.closest(".duty-group"), node);
+  } else if (node.hasAttribute("data-statistics-sort")) {
     const group = node.dataset.statisticsSort;
     const sort = statisticsTables[group];
     sort.column = node.value;

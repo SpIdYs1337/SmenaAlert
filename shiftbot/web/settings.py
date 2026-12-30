@@ -60,8 +60,7 @@ def text(data: dict, key: str, label: str, *, required: bool = True, limit: int 
     return value
 
 
-def duty_settings(data: dict) -> dict:
-    person = text(data, "person", "Дежурный ТУ")
+def duty_settings(data: dict) -> list[dict]:
     start = text(data, "start", "Первый день", limit=10)
     end = text(data, "end", "Последний день", required=False, limit=10) or start
     try:
@@ -71,7 +70,28 @@ def duty_settings(data: dict) -> dict:
         raise InputError("Проверьте даты дежурства.") from None
     if end < start:
         raise InputError("Последний день дежурства не может быть раньше первого.")
-    return {"person": person, "start": start, "end": end}
+    # Older clients submit one person without a scope. A new assignment must
+    # explicitly select the network (null) or a non-empty list of point IDs.
+    entries = data.get("assignments", [data])
+    if not isinstance(entries, list) or not entries:
+        raise InputError("Добавьте хотя бы одного дежурного.")
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise InputError("Проверьте назначения дежурных.")
+        person = text(entry, "person", "Дежурный ТУ")
+        value = {"person": person, "start": start, "end": end}
+        if "points" in entry:
+            if entry["points"] is None:
+                value["points"] = None
+            else:
+                value["points"] = list_ids(entry, "points")
+                if not value["points"]:
+                    raise InputError("Выберите хотя бы один магазин для каждого дежурного.")
+        elif "assignments" in data:
+            raise InputError("Укажите магазины для каждого дежурного.")
+        result.append(value)
+    return result
 
 
 def number(value, label: str, low: int, high: int) -> int:

@@ -303,8 +303,10 @@ def create_app(service: Service, *, admin: str, password: str, secure_cookie=Fal
                 raise InputError("Сохраните настройки SMTP, чтобы включить авторассылку.")
             today = service.now().astimezone(MSK).date().isoformat()
             active = {person["id"] for person in db.list("people") if person["active"]}
-            scheduled = any(duty["end"] >= today and duty["person"] in active for duty in db.duties())
-            if not any(point["active"] and (scheduled or db.targets(point["id"])) for point in db.list("points")):
+            points = {point["id"] for point in db.list("points") if point["active"]}
+            scheduled = any(duty["end"] >= today and duty["person"] in active and
+                            (duty["points"] is None or not points.isdisjoint(duty["points"])) for duty in db.duties())
+            if not points or not (scheduled or any(db.targets(point) for point in points)):
                 raise InputError("Добавьте активную точку и назначьте получателя или дежурного ТУ.")
         db.save_setting("monitor", settings)
         return jsonify(ok=True)
@@ -328,8 +330,8 @@ def create_app(service: Service, *, admin: str, password: str, secure_cookie=Fal
         if request.method == "DELETE":
             db.delete_duty(item_id)
             return jsonify(ok=True)
-        saved = db.save_duty(duty_settings(request_data()), item_id)
-        return jsonify(id=saved), 200 if item_id else 201
+        ids = db.save_duties(duty_settings(request_data()), item_id)
+        return jsonify(id=ids[0], ids=ids), 200 if item_id else 201
 
     @app.post("/api/<entity>")
     @app.route("/api/<entity>/<item_id>", methods=["PUT", "DELETE"])

@@ -181,11 +181,94 @@ class WebPanelTests(unittest.TestCase):
         asyncio.run(self.service.deliver())
         self.assertEqual([msg[0] for msg in self.smtp.messages], ["olga@example.org", "anna@example.org"])
 
+    def test_multiple_duties_route_per_store_and_fall_back_without_duplicates(self):
+        server = self.configure()
+        regular = self.add_person("Анна", "anna@example.org")
+        first = self.add_person("Иван", "ivan@example.org")
+        second = self.add_person("Ольга", "olga@example.org")
+        arbat = self.point(server, "Арбат", [regular, first], 1)
+        shared = self.point(server, "Сокол", [regular], 2)
+        other = self.point(server, "Парк", [regular], 3)
+        single = self.point(server, "Центр", [], 4)
+        ids = self.write("POST", "/duties", {"start": "2026-11-18", "assignments": [
+            {"person": first, "points": [arbat, shared, arbat]},
+            {"person": second, "points": [shared, single]},
+        ]}, 201)["ids"]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual({d["person"]: set(d["points"]) for d in Database(self.db.path).duties()},
+                         {first: {arbat, shared}, second: {shared, single}})
+        self.write("PUT", "/monitor", {"enabled": True})
+        self.current = self.current.replace(minute=15)
+        self.shifts["Сокол"] = [Shift(1, self.current.replace(minute=7))]
+        for _ in range(2):
+            asyncio.run(self.service.check())
+            asyncio.run(self.service.deliver())
+        self.assertCountEqual([(to, subject.split(" · ")[1]) for to, subject, *_ in self.smtp.messages], [
+            ("ivan@example.org", "Арбат"), ("ivan@example.org", "Сокол"),
+            ("olga@example.org", "Сокол"), ("olga@example.org", "Центр"), ("anna@example.org", "Парк")])
+        self.assertEqual(self.db.links()[other], [regular])
+        self.assertEqual({p["id"] for p in self.db.targets(shared)}, {regular})
+        self.assertEqual({p["id"] for p in self.db.targets(shared, auto_day="2026-11-19")}, {regular})
+        self.write("DELETE", f"/duties/{ids[0]}", {})
+        self.assertEqual([p["id"] for p in self.db.targets(shared, auto_day="2026-11-18")], [second])
+        self.assertEqual({p["id"] for p in self.db.targets(arbat, auto_day="2026-11-18")}, {regular, first})
+
+    def test_duty_network_and_store_scope_changes_recheck_the_queue(self):
+        server = self.configure()
+        one = self.point(server, "Арбат", [], 1)
+        first = self.add_person("Иван", "ivan@example.org")
+        second = self.add_person("Ольга", "olga@example.org")
+        value = {"person": first, "start": "2026-11-18", "points": None}
+        duty = self.write("POST", "/duties", value, 201)["id"]
+        two = self.point(server, "Сокол", [], 2)
+        self.write("POST", "/duties", {**value, "person": second, "points": [two]}, 201)
+        self.write("PUT", "/monitor", {"enabled": True})
+        self.current = self.current.replace(minute=15)
+        asyncio.run(self.service.check())
+        self.assertEqual(len(self.db.history()), 3)
+        self.write("PUT", f"/duties/{duty}", {**value, "points": [one]})
+        asyncio.run(self.service.deliver())
+        self.assertCountEqual([(to, subject.split(" · ")[1]) for to, subject, *_ in self.smtp.messages],
+                              [("ivan@example.org", "Арбат"), ("olga@example.org", "Сокол")])
+        self.assertEqual(sum(row["status"] == "cancelled" for row in self.db.history()), 1)
+        self.write("DELETE", f"/points/{one}", {})
+        self.assertEqual([p["id"] for p in self.db.targets(two, auto_day=value["start"])], [second])
+        self.assertEqual(len(self.db.duties()), 1)
+
+    def test_duty_batch_failure_rolls_back_and_unknown_stores_never_expand_scope(self):
+        server = self.configure()
+        point = self.point(server, "Арбат", [], 1)
+        first = self.add_person("Иван", "ivan@example.org")
+        second = self.add_person("Ольга", "olga@example.org")
+        start = "2026-11-18"
+        valid = {"person": first, "points": [point]}
+        for bad in ({"person": second}, {"person": second, "points": []}, {"person": second, "points": ["gone"]},
+                    {"person": second, "points": "all"}, {"person": first, "points": None}, valid):
+            self.write("POST", "/duties", {"start": start, "assignments": [valid, bad]}, 400)
+            self.assertEqual(self.db.duties(), [])
+        duty = self.write("POST", "/duties", {**valid, "start": start}, 201)["id"]
+        self.write("PUT", f"/duties/{duty}", {"start": start, "person": first}, 400)
+        self.assertEqual(self.db.duties()[0]["points"], [point])
+        self.write("PUT", f"/duties/{duty}", {"start": start, "assignments": [{"person": second, "points": None}]})
+        self.assertIsNone(self.db.duties()[0]["points"])
+
+    def test_legacy_network_duty_migration_is_repeatable(self):
+        server = self.configure()
+        person = self.add_person("Иван", "ivan@example.org")
+        point = self.point(server, "Арбат", [], 1)
+        with self.db.connection() as conn:
+            conn.execute("DROP TABLE duty_points")
+            conn.execute("ALTER TABLE duties DROP COLUMN all_points")
+            conn.execute("INSERT INTO duties VALUES ('legacy', ?, '2026-11-18', '2026-11-19')", (person,))
+        for _ in range(2):
+            upgraded = Database(self.db.path)
+            self.assertIsNone(upgraded.duties()[0]["points"])
+            self.assertEqual(upgraded.targets(point, auto_day="2026-11-18")[0]["id"], person)
+
     def test_duty_validates_inclusive_dates_and_protects_active_recipients(self):
         server = self.configure()
         self.point(server, "Арбат", [], 1)
         first = self.add_person("Иван", "ivan@example.org")
-        second = self.add_person("Ольга", "olga@example.org")
         dates = {"person": first, "start": "2026-11-18", "end": "2026-11-21"}
         self.assertEqual(self.client.post("/api/duties", json=dates).status_code, 403)
         self.write("PUT", "/monitor", {"enabled": True}, 400)
@@ -193,17 +276,17 @@ class WebPanelTests(unittest.TestCase):
             self.write("POST", "/duties", {**dates, **change}, 400)
         duty = self.write("POST", "/duties", dates, 201)["id"]
         self.write("PUT", "/monitor", {"enabled": True})
-        self.write("POST", "/duties", {"person": second, "start": "2026-11-21"}, 400)
-        self.write("POST", "/duties", {"person": second, "start": "2026-11-17", "end": "2026-11-22"}, 400)
+        self.write("POST", "/duties", {"person": first, "start": "2026-11-21"}, 400)
+        self.write("POST", "/duties", {"person": first, "start": "2026-11-17", "end": "2026-11-22"}, 400)
         self.write("DELETE", f"/people/{first}", {}, 400)
         paused = {"email": "ivan@example.org", "active": False}
         self.write("PUT", f"/people/{first}", paused, 400)
-        self.assertEqual(self.client.get("/api/dashboard").get_json()["duties"], [{**dates, "id": duty}])
-        self.assertEqual(Database(self.db.path).duties(), [{**dates, "id": duty}])
+        self.assertEqual(self.client.get("/api/dashboard").get_json()["duties"], [{**dates, "id": duty, "points": None}])
+        self.assertEqual(Database(self.db.path).duties(), [{**dates, "id": duty, "points": None}])
         self.write("DELETE", f"/duties/{duty}", {})
         self.write("PUT", f"/people/{first}", paused)
         self.write("POST", "/duties", dates, 400)
-        self.write("PUT", f"/duties/{duty}", {**dates, "person": second}, 400)
+        self.write("PUT", f"/duties/{duty}", {**dates, "person": first}, 400)
         self.assertFalse(self.db.duties())
 
     def test_auto_alert_only_goes_to_assigned_people_and_stops_after_opening(self):
